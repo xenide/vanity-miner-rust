@@ -1,9 +1,9 @@
 use clap::Parser;
+use keccak_asm::Keccak256;
 use rayon::prelude::*;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
-use tiny_keccak::{Hasher, Keccak};
 
 /// SUB_ZERO vanity address miner (CREATE3 pattern)
 ///
@@ -49,16 +49,76 @@ const CREATE2_PREFIX: [u8; 21] = {
     arr
 };
 
-#[inline(always)]
-fn keccak256(data: &[u8]) -> [u8; 32] {
-    let mut hasher = Keccak::v256();
-    let mut output = [0u8; 32];
-    hasher.update(data);
-    hasher.finalize(&mut output);
-    output
+struct MinerContext {
+    create2_input: [u8; 85],
+    create_input_short: [u8; 23],
+    create_input_long: [u8; 24],
 }
 
-/// Compute CREATE2 address: keccak256(0xff || deployer || salt || init_code_hash)[12:]
+impl MinerContext {
+    fn new() -> Self {
+        let mut create2_input = [0u8; 85];
+        create2_input[..21].copy_from_slice(&CREATE2_PREFIX);
+        create2_input[53..85].copy_from_slice(&DEPLOY_PROXY_INITHASH);
+
+        let mut create_input_short = [0u8; 23];
+        create_input_short[0] = 0xd6;
+        create_input_short[1] = 0x94;
+
+        let mut create_input_long = [0u8; 24];
+        create_input_long[0] = 0xd7;
+        create_input_long[1] = 0x94;
+        create_input_long[22] = 0x81;
+
+        Self {
+            create2_input,
+            create_input_short,
+            create_input_long,
+        }
+    }
+
+    #[inline(always)]
+    fn compute_create2_address(&mut self, salt: &[u8; 32]) -> [u8; 20] {
+        self.create2_input[21..53].copy_from_slice(salt);
+
+        let hash: [u8; 32] = Keccak256::digest(&self.create2_input).into();
+        let mut addr = [0u8; 20];
+        addr.copy_from_slice(&hash[12..]);
+        addr
+    }
+
+    #[inline(always)]
+    fn set_deploy_proxy(&mut self, deploy_proxy: &[u8; 20]) {
+        self.create_input_short[2..22].copy_from_slice(deploy_proxy);
+        self.create_input_long[2..22].copy_from_slice(deploy_proxy);
+    }
+
+    #[inline(always)]
+    fn compute_create_address_short(&mut self, nonce: u8) -> [u8; 20] {
+        self.create_input_short[22] = nonce;
+        let hash: [u8; 32] = Keccak256::digest(&self.create_input_short).into();
+        let mut addr = [0u8; 20];
+        addr.copy_from_slice(&hash[12..]);
+        addr
+    }
+
+    #[inline(always)]
+    fn compute_create_address_long(&mut self, nonce: u8) -> [u8; 20] {
+        self.create_input_long[23] = nonce;
+        let hash: [u8; 32] = Keccak256::digest(&self.create_input_long).into();
+        let mut addr = [0u8; 20];
+        addr.copy_from_slice(&hash[12..]);
+        addr
+    }
+}
+
+#[cfg(test)]
+#[inline(always)]
+fn keccak256(data: &[u8]) -> [u8; 32] {
+    Keccak256::digest(data).into()
+}
+
+#[cfg(test)]
 #[inline(always)]
 fn create2_address(salt: &[u8; 32]) -> [u8; 20] {
     let mut input = [0u8; 85];
@@ -72,13 +132,10 @@ fn create2_address(salt: &[u8; 32]) -> [u8; 20] {
     addr
 }
 
-/// Compute CREATE address for nonces 1-128 (optimized hot path)
-/// RLP for nonces 1-127: [0xd6, 0x94, sender (20 bytes), nonce (1 byte)]
-/// RLP for nonce 128: [0xd7, 0x94, sender (20 bytes), 0x81, 0x80]
+#[cfg(test)]
 #[inline(always)]
 fn create_address_fast(sender: &[u8; 20], nonce: u8) -> [u8; 20] {
     let hash = if nonce <= 127 {
-        // Nonces 1-127: RLP list of 22 bytes
         let mut input = [0u8; 23];
         input[0] = 0xd6;
         input[1] = 0x94;
@@ -86,7 +143,6 @@ fn create_address_fast(sender: &[u8; 20], nonce: u8) -> [u8; 20] {
         input[22] = nonce;
         keccak256(&input)
     } else {
-        // Nonces 128-255: RLP list of 23 bytes
         let mut input = [0u8; 24];
         input[0] = 0xd7;
         input[1] = 0x94;
@@ -119,9 +175,8 @@ fn has_leading_zeros(addr: &[u8; 20], num_bytes: usize) -> bool {
     }
 }
 
-/// Mine a range of salt suffixes (last 12 bytes)
-/// Salt structure: [owner (20 bytes)][suffix (12 bytes)]
-fn mine_range(
+/// Mine a range of salt suffixes with pre-allocated buffers (optimized)
+fn mine_range_optimized(
     start_suffix: u128,
     range_size: u64,
     owner: &[u8; 20],
@@ -129,6 +184,7 @@ fn mine_range(
     found: &AtomicBool,
     counter: &AtomicU64,
 ) -> Option<([u8; 32], u8, [u8; 20])> {
+    let mut ctx = MinerContext::new();
     let mut salt = [0u8; 32];
     salt[..20].copy_from_slice(owner);
 
@@ -139,38 +195,61 @@ fn mine_range(
             return None;
         }
 
-        // Only vary the last 12 bytes (96 bits)
         let suffix = start_suffix.wrapping_add(i as u128);
         let suffix_bytes = suffix.to_be_bytes();
-        salt[20..32].copy_from_slice(&suffix_bytes[4..]); // Take last 12 bytes
+        salt[20..32].copy_from_slice(&suffix_bytes[4..]);
 
-        // Compute CREATE2 address ONCE per salt
-        let deploy_proxy = create2_address(&salt);
+        let deploy_proxy = ctx.compute_create2_address(&salt);
+        ctx.set_deploy_proxy(&deploy_proxy);
 
-        // Then iterate nonces (CREATE uses nonce+1, so actual nonces are 1-256)
-        for nonce in 0u8..=255 {
-            // nonce+1 for actual deployment nonce (1-256)
-            let actual_nonce = nonce.wrapping_add(1);
-            let addr = create_address_fast(&deploy_proxy, actual_nonce);
-
+        // Loop 1: Nonces 1-127 (short RLP, 23 bytes)
+        for nonce in 1u8..=127 {
+            let addr = ctx.compute_create_address_short(nonce);
             if has_leading_zeros(&addr, required_zeros) {
-                // Update counter before returning
-                counter.fetch_add(local_count + (nonce as u64) + 1, Ordering::Relaxed);
+                counter.fetch_add(local_count + (nonce as u64), Ordering::Relaxed);
                 found.store(true, Ordering::Relaxed);
-                return Some((salt, nonce, addr));
+                return Some((salt, nonce - 1, addr));
+            }
+        }
+
+        // Loop 2: Nonces 128-256 (long RLP, 24 bytes)
+        for nonce in 128u8..=255 {
+            let addr = ctx.compute_create_address_long(nonce);
+            if has_leading_zeros(&addr, required_zeros) {
+                counter.fetch_add(local_count + (nonce as u64), Ordering::Relaxed);
+                found.store(true, Ordering::Relaxed);
+                return Some((salt, nonce - 1, addr));
+            }
+        }
+
+        // Nonce 256 (wraps to 0 in u8, but actual nonce is 256)
+        // For nonce 256: RLP is [0xd8, 0x94, sender, 0x82, 0x01, 0x00] (25 bytes)
+        {
+            let mut input = [0u8; 25];
+            input[0] = 0xd8;
+            input[1] = 0x94;
+            input[2..22].copy_from_slice(&deploy_proxy);
+            input[22] = 0x82;
+            input[23] = 0x01;
+            input[24] = 0x00;
+            let hash: [u8; 32] = Keccak256::digest(&input).into();
+            let mut addr = [0u8; 20];
+            addr.copy_from_slice(&hash[12..]);
+            if has_leading_zeros(&addr, required_zeros) {
+                counter.fetch_add(local_count + 256, Ordering::Relaxed);
+                found.store(true, Ordering::Relaxed);
+                return Some((salt, 255, addr));
             }
         }
 
         local_count += 256;
 
-        // Batch counter updates every 100 salts
         if local_count >= 25600 {
             counter.fetch_add(local_count, Ordering::Relaxed);
             local_count = 0;
         }
     }
 
-    // Final counter update
     if local_count > 0 {
         counter.fetch_add(local_count, Ordering::Relaxed);
     }
@@ -180,7 +259,6 @@ fn mine_range(
 fn main() {
     let args = Args::parse();
 
-    // Parse owner address
     let owner_hex = args.owner.trim_start_matches("0x");
     if owner_hex.len() != 40 {
         eprintln!("Error: Owner address must be 20 bytes (40 hex chars)");
@@ -207,7 +285,6 @@ fn main() {
     println!("Salt structure: [owner (20 bytes)][variable (12 bytes)]");
     println!();
 
-    // Starting suffix (12 bytes = 96 bits)
     let start_suffix: u128 = if let Some(start) = args.start {
         let bytes = hex::decode(start.trim_start_matches("0x")).expect("Invalid start hex");
         let mut suffix = [0u8; 16];
@@ -215,7 +292,6 @@ fn main() {
         suffix[offset..offset + bytes.len().min(12)].copy_from_slice(&bytes[..bytes.len().min(12)]);
         u128::from_be_bytes(suffix)
     } else {
-        // Random starting point
         let random_bytes: [u8; 12] = rand::random();
         let mut suffix = [0u8; 16];
         suffix[4..].copy_from_slice(&random_bytes);
@@ -229,7 +305,6 @@ fn main() {
     let counter = Arc::new(AtomicU64::new(0));
     let start_time = Instant::now();
 
-    // Spawn a thread to print progress
     let counter_clone = counter.clone();
     let found_clone = found.clone();
     std::thread::spawn(move || {
@@ -261,7 +336,7 @@ fn main() {
             .into_par_iter()
             .filter_map(|i| {
                 let suffix_start = start_suffix.wrapping_add((batch_start + (i as u64) * batch_size) as u128);
-                mine_range(
+                mine_range_optimized(
                     suffix_start,
                     batch_size,
                     &owner,
@@ -358,5 +433,32 @@ mod tests {
 
         assert!(has_leading_zeros(&addr6, 6));
         assert!(!has_leading_zeros(&addr6, 7));
+    }
+
+    #[test]
+    fn test_miner_context_matches_standalone() {
+        let salt: [u8; 32] =
+            hex_literal::hex!("2c8b14a270eb080c2662a12936bb6b2babf15bf844404871a2914f010e487329");
+
+        let standalone_addr = create2_address(&salt);
+
+        let mut ctx = MinerContext::new();
+        let ctx_addr = ctx.compute_create2_address(&salt);
+
+        assert_eq!(standalone_addr, ctx_addr, "CREATE2 address mismatch");
+
+        ctx.set_deploy_proxy(&standalone_addr);
+
+        for nonce in 1u8..=127 {
+            let standalone = create_address_fast(&standalone_addr, nonce);
+            let optimized = ctx.compute_create_address_short(nonce);
+            assert_eq!(standalone, optimized, "Short CREATE address mismatch at nonce {}", nonce);
+        }
+
+        for nonce in 128u8..=255 {
+            let standalone = create_address_fast(&standalone_addr, nonce);
+            let optimized = ctx.compute_create_address_long(nonce);
+            assert_eq!(standalone, optimized, "Long CREATE address mismatch at nonce {}", nonce);
+        }
     }
 }

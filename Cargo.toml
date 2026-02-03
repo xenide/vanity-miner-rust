@@ -1,0 +1,22 @@
+[package]
+name = "vanity-miner"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+keccak-asm = "0.1"
+rayon = "1.10"
+rand = "0.8"
+hex = "0.4"
+hex-literal = "0.4"
+clap = { version = "4", features = ["derive"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+
+[profile.release.build-override]
+opt-level = 3
