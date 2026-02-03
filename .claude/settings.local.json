@@ -1,0 +1,8 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(cargo test:*)",
+      "Bash(git -C /Users/alexlau/ghq/github.com/xenide/vanity-miner-rust status)"
+    ]
+  }
+}

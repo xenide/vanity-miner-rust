@@ -2,6 +2,9 @@
 name = "vanity-miner"
 version = "0.1.0"
 edition = "2021"
+description = "SUB_ZERO vanity Ethereum address miner using the CREATE3 pattern"
+license = "MIT"
+repository = "https://github.com/xenide/vanity-miner-rust"
 
 [dependencies]
 keccak-asm = "0.1"
