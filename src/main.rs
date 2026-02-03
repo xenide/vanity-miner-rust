@@ -33,10 +33,23 @@ struct Args {
 const SUB_ZERO: [u8; 20] = hex_literal::hex!("000000000000b361194cfe6312EE3210d53C15AA");
 
 // DEPLOY_PROXY_INITHASH from SUB_ZERO
-// keccak256(hex"60288060093d393df36001600581360334348434363434376d01e4a82b33373de1334e7d8f48795af49247f034521b34f3")
 const DEPLOY_PROXY_INITHASH: [u8; 32] =
     hex_literal::hex!("1decbcf04b355d500cbc3bd83c892545b4df34bd5b2c9d91b9f7f8165e2095c3");
 
+// Pre-computed prefix for CREATE2: 0xff || SUB_ZERO || ... || DEPLOY_PROXY_INITHASH
+// We only need to fill in the salt (bytes 21-53)
+const CREATE2_PREFIX: [u8; 21] = {
+    let mut arr = [0u8; 21];
+    arr[0] = 0xff;
+    arr[1] = SUB_ZERO[0]; arr[2] = SUB_ZERO[1]; arr[3] = SUB_ZERO[2]; arr[4] = SUB_ZERO[3];
+    arr[5] = SUB_ZERO[4]; arr[6] = SUB_ZERO[5]; arr[7] = SUB_ZERO[6]; arr[8] = SUB_ZERO[7];
+    arr[9] = SUB_ZERO[8]; arr[10] = SUB_ZERO[9]; arr[11] = SUB_ZERO[10]; arr[12] = SUB_ZERO[11];
+    arr[13] = SUB_ZERO[12]; arr[14] = SUB_ZERO[13]; arr[15] = SUB_ZERO[14]; arr[16] = SUB_ZERO[15];
+    arr[17] = SUB_ZERO[16]; arr[18] = SUB_ZERO[17]; arr[19] = SUB_ZERO[18]; arr[20] = SUB_ZERO[19];
+    arr
+};
+
+#[inline(always)]
 fn keccak256(data: &[u8]) -> [u8; 32] {
     let mut hasher = Keccak::v256();
     let mut output = [0u8; 32];
@@ -46,12 +59,12 @@ fn keccak256(data: &[u8]) -> [u8; 32] {
 }
 
 /// Compute CREATE2 address: keccak256(0xff || deployer || salt || init_code_hash)[12:]
-fn create2_address(deployer: &[u8; 20], salt: &[u8; 32], init_code_hash: &[u8; 32]) -> [u8; 20] {
-    let mut input = [0u8; 85]; // 1 + 20 + 32 + 32
-    input[0] = 0xff;
-    input[1..21].copy_from_slice(deployer);
+#[inline(always)]
+fn create2_address(salt: &[u8; 32]) -> [u8; 20] {
+    let mut input = [0u8; 85];
+    input[..21].copy_from_slice(&CREATE2_PREFIX);
     input[21..53].copy_from_slice(salt);
-    input[53..85].copy_from_slice(init_code_hash);
+    input[53..85].copy_from_slice(&DEPLOY_PROXY_INITHASH);
 
     let hash = keccak256(&input);
     let mut addr = [0u8; 20];
@@ -59,45 +72,28 @@ fn create2_address(deployer: &[u8; 20], salt: &[u8; 32], init_code_hash: &[u8; 3
     addr
 }
 
-/// Compute CREATE address using RLP encoding: keccak256(rlp([sender, nonce]))[12:]
-fn create_address(sender: &[u8; 20], nonce: u64) -> [u8; 20] {
-    let hash = if nonce == 0 {
-        // RLP: [0xd6, 0x94, sender..., 0x80]
+/// Compute CREATE address for nonces 1-128 (optimized hot path)
+/// RLP for nonces 1-127: [0xd6, 0x94, sender (20 bytes), nonce (1 byte)]
+/// RLP for nonce 128: [0xd7, 0x94, sender (20 bytes), 0x81, 0x80]
+#[inline(always)]
+fn create_address_fast(sender: &[u8; 20], nonce: u8) -> [u8; 20] {
+    let hash = if nonce <= 127 {
+        // Nonces 1-127: RLP list of 22 bytes
         let mut input = [0u8; 23];
         input[0] = 0xd6;
         input[1] = 0x94;
         input[2..22].copy_from_slice(sender);
-        input[22] = 0x80;
+        input[22] = nonce;
         keccak256(&input)
-    } else if nonce <= 0x7f {
-        // RLP: [0xd6, 0x94, sender..., nonce]
-        let mut input = [0u8; 23];
-        input[0] = 0xd6;
-        input[1] = 0x94;
-        input[2..22].copy_from_slice(sender);
-        input[22] = nonce as u8;
-        keccak256(&input)
-    } else if nonce <= 0xff {
-        // RLP: [0xd7, 0x94, sender..., 0x81, nonce]
+    } else {
+        // Nonces 128-255: RLP list of 23 bytes
         let mut input = [0u8; 24];
         input[0] = 0xd7;
         input[1] = 0x94;
         input[2..22].copy_from_slice(sender);
         input[22] = 0x81;
-        input[23] = nonce as u8;
+        input[23] = nonce;
         keccak256(&input)
-    } else if nonce <= 0xffff {
-        // RLP: [0xd8, 0x94, sender..., 0x82, nonce_hi, nonce_lo]
-        let mut input = [0u8; 25];
-        input[0] = 0xd8;
-        input[1] = 0x94;
-        input[2..22].copy_from_slice(sender);
-        input[22] = 0x82;
-        input[23] = (nonce >> 8) as u8;
-        input[24] = nonce as u8;
-        keccak256(&input)
-    } else {
-        panic!("Nonce too large");
     };
 
     let mut addr = [0u8; 20];
@@ -105,16 +101,22 @@ fn create_address(sender: &[u8; 20], nonce: u64) -> [u8; 20] {
     addr
 }
 
-/// Compute vanity address using CREATE3 pattern:
-/// 1. deployProxy = CREATE2(SUB_ZERO, salt, DEPLOY_PROXY_INITHASH)
-/// 2. vanity = CREATE(deployProxy, nonce + 1)
-fn compute_address(salt: &[u8; 32], nonce: u8) -> [u8; 20] {
-    let deploy_proxy = create2_address(&SUB_ZERO, salt, &DEPLOY_PROXY_INITHASH);
-    create_address(&deploy_proxy, (nonce as u64) + 1)
-}
-
+/// Check leading zeros without branching per byte
+#[inline(always)]
 fn has_leading_zeros(addr: &[u8; 20], num_bytes: usize) -> bool {
-    addr[..num_bytes].iter().all(|&b| b == 0)
+    match num_bytes {
+        1 => addr[0] == 0,
+        2 => addr[0] == 0 && addr[1] == 0,
+        3 => addr[0] == 0 && addr[1] == 0 && addr[2] == 0,
+        4 => u32::from_be_bytes([addr[0], addr[1], addr[2], addr[3]]) == 0,
+        5 => u32::from_be_bytes([addr[0], addr[1], addr[2], addr[3]]) == 0 && addr[4] == 0,
+        6 => u32::from_be_bytes([addr[0], addr[1], addr[2], addr[3]]) == 0
+            && addr[4] == 0 && addr[5] == 0,
+        7 => u32::from_be_bytes([addr[0], addr[1], addr[2], addr[3]]) == 0
+            && addr[4] == 0 && addr[5] == 0 && addr[6] == 0,
+        8 => u64::from_be_bytes([addr[0], addr[1], addr[2], addr[3], addr[4], addr[5], addr[6], addr[7]]) == 0,
+        _ => addr[..num_bytes].iter().all(|&b| b == 0),
+    }
 }
 
 /// Mine a range of salt suffixes (last 12 bytes)
@@ -130,26 +132,47 @@ fn mine_range(
     let mut salt = [0u8; 32];
     salt[..20].copy_from_slice(owner);
 
+    let mut local_count = 0u64;
+
     for i in 0..range_size {
-        if found.load(Ordering::Relaxed) {
+        if i % 1000 == 0 && found.load(Ordering::Relaxed) {
             return None;
         }
 
         // Only vary the last 12 bytes (96 bits)
         let suffix = start_suffix.wrapping_add(i as u128);
-        // Mask to 96 bits and convert to bytes
-        let suffix_bytes = (suffix & 0xFFFFFFFFFFFFFFFFFFFFFFFFu128).to_be_bytes();
-        salt[20..32].copy_from_slice(&suffix_bytes[4..]); // Take last 12 bytes of u128
+        let suffix_bytes = suffix.to_be_bytes();
+        salt[20..32].copy_from_slice(&suffix_bytes[4..]); // Take last 12 bytes
 
+        // Compute CREATE2 address ONCE per salt
+        let deploy_proxy = create2_address(&salt);
+
+        // Then iterate nonces (CREATE uses nonce+1, so actual nonces are 1-256)
         for nonce in 0u8..=255 {
-            let addr = compute_address(&salt, nonce);
+            // nonce+1 for actual deployment nonce (1-256)
+            let actual_nonce = nonce.wrapping_add(1);
+            let addr = create_address_fast(&deploy_proxy, actual_nonce);
+
             if has_leading_zeros(&addr, required_zeros) {
+                // Update counter before returning
+                counter.fetch_add(local_count + (nonce as u64) + 1, Ordering::Relaxed);
                 found.store(true, Ordering::Relaxed);
                 return Some((salt, nonce, addr));
             }
         }
 
-        counter.fetch_add(256, Ordering::Relaxed);
+        local_count += 256;
+
+        // Batch counter updates every 100 salts
+        if local_count >= 25600 {
+            counter.fetch_add(local_count, Ordering::Relaxed);
+            local_count = 0;
+        }
+    }
+
+    // Final counter update
+    if local_count > 0 {
+        counter.fetch_add(local_count, Ordering::Relaxed);
     }
     None
 }
@@ -182,7 +205,6 @@ fn main() {
     println!("Using {} threads", num_threads);
     println!();
     println!("Salt structure: [owner (20 bytes)][variable (12 bytes)]");
-    println!("Search space: 2^96 * 256 nonces = 2^104 combinations");
     println!();
 
     // Starting suffix (12 bytes = 96 bits)
@@ -281,9 +303,13 @@ fn main() {
 mod tests {
     use super::*;
 
+    fn compute_address(salt: &[u8; 32], nonce: u8) -> [u8; 20] {
+        let deploy_proxy = create2_address(salt);
+        create_address_fast(&deploy_proxy, nonce.wrapping_add(1))
+    }
+
     #[test]
     fn test_known_address() {
-        // Known values from on-chain
         let salt: [u8; 32] =
             hex_literal::hex!("2c8b14a270eb080c2662a12936bb6b2babf15bf844404871a2914f010e487329");
         let nonce: u8 = 28;
@@ -299,12 +325,8 @@ mod tests {
 
     #[test]
     fn test_salt_owner() {
-        // Verify that _saltOwner(id) returns the first 20 bytes
         let salt: [u8; 32] =
             hex_literal::hex!("2c8b14a270eb080c2662a12936bb6b2babf15bf844404871a2914f010e487329");
-
-        // _saltOwner(id) = address(uint160(id >> 96))
-        // This means the first 20 bytes of the salt
         let owner = &salt[..20];
         assert_eq!(
             hex::encode(owner),
@@ -314,18 +336,27 @@ mod tests {
 
     #[test]
     fn test_salt_structure() {
-        // Test that our salt construction is correct
         let owner = hex_literal::hex!("2508b97B8041960ccA8AaBC7662F07EC8e285F6d");
         let suffix: u128 = 0x123456789abc;
 
         let mut salt = [0u8; 32];
         salt[..20].copy_from_slice(&owner);
-        let suffix_bytes = (suffix & 0xFFFFFFFFFFFFFFFFFFFFFFFFu128).to_be_bytes();
+        let suffix_bytes = suffix.to_be_bytes();
         salt[20..32].copy_from_slice(&suffix_bytes[4..]);
 
-        // First 20 bytes should be owner
         assert_eq!(&salt[..20], &owner);
-        // Last 12 bytes should be suffix (zero-padded to 12 bytes)
         assert_eq!(hex::encode(&salt[20..]), "000000000000123456789abc");
+    }
+
+    #[test]
+    fn test_leading_zeros() {
+        let addr4: [u8; 20] = hex_literal::hex!("00000000277b116daf3070e417a56b0272260d37");
+        let addr6: [u8; 20] = hex_literal::hex!("000000000000a0220e791bae32b16c0406980c42");
+
+        assert!(has_leading_zeros(&addr4, 4));
+        assert!(!has_leading_zeros(&addr4, 5));
+
+        assert!(has_leading_zeros(&addr6, 6));
+        assert!(!has_leading_zeros(&addr6, 7));
     }
 }
