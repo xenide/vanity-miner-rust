@@ -1,9 +1,53 @@
 use clap::Parser;
-use keccak_asm::Keccak256;
 use rayon::prelude::*;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
+
+// On aarch64 with sha3 target feature, call the crypto-extension variants directly.
+// The _cext functions use ARMv8.2 SHA3 instructions (EOR3, RAX1, XAR, BCAX).
+#[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
+#[link(name = "keccak", kind = "static")]
+extern "C" {
+    #[link_name = "KECCAK_ASM_SHA3_absorb_cext"]
+    fn sha3_absorb_cext(a: *mut [u64; 25], inp: *const u8, len: usize, r: usize) -> usize;
+
+    #[link_name = "KECCAK_ASM_SHA3_squeeze_cext"]
+    fn sha3_squeeze_cext(a: *mut [u64; 25], out: *mut u8, len: usize, r: usize);
+}
+
+#[cfg(not(all(target_arch = "aarch64", target_feature = "sha3")))]
+use sha3_asm::{SHA3_absorb as sha3_absorb_cext, SHA3_squeeze as sha3_squeeze_cext};
+
+const KECCAK256_RATE: usize = 136; // (1600 - 256*2) / 8
+
+#[inline(always)]
+fn keccak256(data: &[u8]) -> [u8; 32] {
+    let mut state = [0u64; 25];
+    let mut buf = [0u8; KECCAK256_RATE];
+    let len = data.len();
+
+    unsafe {
+        let rem = if len >= KECCAK256_RATE {
+            sha3_absorb_cext(&mut state, data.as_ptr(), len, KECCAK256_RATE)
+        } else {
+            len
+        };
+
+        // Pad remaining bytes: copy leftover, apply Keccak padding (0x01...0x80)
+        let tail = &data[len - rem..];
+        buf[..rem].copy_from_slice(tail);
+        buf[rem] = 0x01;
+        // zero fill is already done (buf initialized to 0)
+        buf[KECCAK256_RATE - 1] |= 0x80;
+
+        sha3_absorb_cext(&mut state, buf.as_ptr(), KECCAK256_RATE, KECCAK256_RATE);
+
+        let mut out = [0u8; 32];
+        sha3_squeeze_cext(&mut state, out.as_mut_ptr(), 32, KECCAK256_RATE);
+        out
+    }
+}
 
 /// SUB_ZERO vanity address miner (CREATE3 pattern)
 ///
@@ -81,7 +125,7 @@ impl MinerContext {
     fn compute_create2_address(&mut self, salt: &[u8; 32]) -> [u8; 20] {
         self.create2_input[21..53].copy_from_slice(salt);
 
-        let hash: [u8; 32] = Keccak256::digest(&self.create2_input).into();
+        let hash = keccak256(&self.create2_input);
         let mut addr = [0u8; 20];
         addr.copy_from_slice(&hash[12..]);
         addr
@@ -96,7 +140,7 @@ impl MinerContext {
     #[inline(always)]
     fn compute_create_address_short(&mut self, nonce: u8) -> [u8; 20] {
         self.create_input_short[22] = nonce;
-        let hash: [u8; 32] = Keccak256::digest(&self.create_input_short).into();
+        let hash = keccak256(&self.create_input_short);
         let mut addr = [0u8; 20];
         addr.copy_from_slice(&hash[12..]);
         addr
@@ -105,17 +149,11 @@ impl MinerContext {
     #[inline(always)]
     fn compute_create_address_long(&mut self, nonce: u8) -> [u8; 20] {
         self.create_input_long[23] = nonce;
-        let hash: [u8; 32] = Keccak256::digest(&self.create_input_long).into();
+        let hash = keccak256(&self.create_input_long);
         let mut addr = [0u8; 20];
         addr.copy_from_slice(&hash[12..]);
         addr
     }
-}
-
-#[cfg(test)]
-#[inline(always)]
-fn keccak256(data: &[u8]) -> [u8; 32] {
-    Keccak256::digest(data).into()
 }
 
 #[cfg(test)]
@@ -232,7 +270,7 @@ fn mine_range_optimized(
             input[22] = 0x82;
             input[23] = 0x01;
             input[24] = 0x00;
-            let hash: [u8; 32] = Keccak256::digest(&input).into();
+            let hash = keccak256(&input);
             let mut addr = [0u8; 20];
             addr.copy_from_slice(&hash[12..]);
             if has_leading_zeros(&addr, required_zeros) {
