@@ -13,6 +13,7 @@ rand = "0.8"
 hex = "0.4"
 hex-literal = "0.4"
 clap = { version = "4", features = ["derive"] }
+crossterm = "0.28"
 
 [profile.release]
 opt-level = 3

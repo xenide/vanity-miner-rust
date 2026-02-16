@@ -1,8 +1,9 @@
 use clap::Parser;
+use crossterm::event::{self, Event, KeyCode, KeyModifiers};
 use rayon::prelude::*;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 // On aarch64 with sha3 target feature, call the crypto-extension variants directly.
 // The _cext functions use ARMv8.2 SHA3 instructions (EOR3, RAX1, XAR, BCAX).
@@ -221,6 +222,7 @@ fn mine_range_optimized(
     required_zeros: usize,
     found: &AtomicBool,
     counter: &AtomicU64,
+    paused: &AtomicBool,
 ) -> Option<([u8; 32], u8, [u8; 20])> {
     let mut ctx = MinerContext::new();
     let mut salt = [0u8; 32];
@@ -229,8 +231,13 @@ fn mine_range_optimized(
     let mut local_count = 0u64;
 
     for i in 0..range_size {
-        if i % 1000 == 0 && found.load(Ordering::Relaxed) {
-            return None;
+        if i % 1000 == 0 {
+            if found.load(Ordering::Relaxed) {
+                return None;
+            }
+            while paused.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
         }
 
         let suffix = start_suffix.wrapping_add(i as u128);
@@ -341,14 +348,47 @@ fn main() {
 
     let found = Arc::new(AtomicBool::new(false));
     let counter = Arc::new(AtomicU64::new(0));
+    let paused = Arc::new(AtomicBool::new(false));
     let start_time = Instant::now();
+
+    println!("Press SPACE to pause/resume mining");
+    println!();
+
+    let paused_input = paused.clone();
+    let found_input = found.clone();
+    std::thread::spawn(move || {
+        crossterm::terminal::enable_raw_mode().expect("Failed to enable raw mode");
+        loop {
+            if found_input.load(Ordering::Relaxed) {
+                break;
+            }
+            if event::poll(Duration::from_millis(100)).unwrap_or(false) {
+                if let Ok(Event::Key(key)) = event::read() {
+                    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+                        crossterm::terminal::disable_raw_mode().ok();
+                        std::process::exit(0);
+                    }
+                    if key.code == KeyCode::Char(' ') {
+                        let was_paused = paused_input.fetch_xor(true, Ordering::Relaxed);
+                        if was_paused {
+                            eprintln!("\r\n[RESUMED]\r");
+                        } else {
+                            eprintln!("\r\n[PAUSED]\r");
+                        }
+                    }
+                }
+            }
+        }
+        crossterm::terminal::disable_raw_mode().ok();
+    });
 
     let counter_clone = counter.clone();
     let found_clone = found.clone();
+    let paused_clone = paused.clone();
     std::thread::spawn(move || {
         let mut last_count = 0u64;
         loop {
-            std::thread::sleep(std::time::Duration::from_secs(5));
+            std::thread::sleep(Duration::from_secs(10));
             if found_clone.load(Ordering::Relaxed) {
                 break;
             }
@@ -357,11 +397,13 @@ fn main() {
             let rate = count as f64 / elapsed;
             let delta = count - last_count;
             last_count = count;
-            println!(
-                "Checked {:>12} combinations | Rate: {:.2}M/s | Recent: {:.2}M/5s",
+            let paused_tag = if paused_clone.load(Ordering::Relaxed) { " [PAUSED]" } else { "" };
+            eprintln!(
+                "\rChecked {:>12} combinations | Rate: {:.2}M/s | Recent: {:.2}M/10s{}",
                 count,
                 rate / 1_000_000.0,
-                delta as f64 / 5_000_000.0
+                delta as f64 / 10_000_000.0,
+                paused_tag
             );
         }
     });
@@ -381,11 +423,13 @@ fn main() {
                     args.zeros as usize,
                     &found,
                     &counter,
+                    &paused,
                 )
             })
             .collect();
 
         if let Some((salt, nonce, addr)) = results.into_iter().next() {
+            crossterm::terminal::disable_raw_mode().ok();
             let elapsed = start_time.elapsed();
             let count = counter.load(Ordering::Relaxed);
 
