@@ -323,7 +323,7 @@ fn main() {
     let num_threads = rayon::current_num_threads();
     println!("SUB_ZERO Vanity Address Miner (CREATE3)");
     println!("========================================");
-    println!("Owner address: 0x{}", hex::encode(&owner));
+    println!("Owner address: 0x{}", hex::encode(owner));
     println!("Looking for {} leading zero bytes", args.zeros);
     println!("Using {} threads", num_threads);
     println!();
@@ -408,27 +408,28 @@ fn main() {
         }
     });
 
-    let batch_size = 10_000u64;
+    let chunk_size = 2_500u64;
+    let num_chunks = (num_threads as u64) * 4;
     let mut batch_start = 0u64;
 
     loop {
-        let results: Vec<_> = (0..num_threads)
+        let result = (0..num_chunks)
             .into_par_iter()
-            .filter_map(|i| {
-                let suffix_start = start_suffix.wrapping_add((batch_start + (i as u64) * batch_size) as u128);
+            .find_map_any(|i| {
+                let suffix_start =
+                    start_suffix.wrapping_add((batch_start + i * chunk_size) as u128);
                 mine_range_optimized(
                     suffix_start,
-                    batch_size,
+                    chunk_size,
                     &owner,
                     args.zeros as usize,
                     &found,
                     &counter,
                     &paused,
                 )
-            })
-            .collect();
+            });
 
-        if let Some((salt, nonce, addr)) = results.into_iter().next() {
+        if let Some((salt, nonce, addr)) = result {
             crossterm::terminal::disable_raw_mode().ok();
             let elapsed = start_time.elapsed();
             let count = counter.load(Ordering::Relaxed);
@@ -452,7 +453,7 @@ fn main() {
             break;
         }
 
-        batch_start += (num_threads as u64) * batch_size;
+        batch_start += num_chunks * chunk_size;
     }
 }
 

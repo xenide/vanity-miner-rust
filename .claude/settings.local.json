@@ -12,7 +12,15 @@
       "Bash(cargo search:*)",
       "Bash(git checkout:*)",
       "Bash(cargo clean:*)",
-      "Bash(cargo build:*)"
+      "Bash(cargo build:*)",
+      "Bash(system_profiler SPHardwareDataType)",
+      "Bash(grep -E \"\\\\.\\(rs|toml|md\\)$\")",
+      "Bash(cargo locate-project:*)",
+      "Bash(rg 'fn find_map' ~/.cargo/registry/src/*/rayon-1.11.0/src/iter/mod.rs)",
+      "Bash(rg KECCAK_ASM ~/.cargo/registry/src/*/sha3-asm-0.1.5/src/lib.rs)",
+      "Bash(cat:*)",
+      "Bash(cargo doc:*)",
+      "Bash(cargo clippy:*)"
     ]
   }
 }
